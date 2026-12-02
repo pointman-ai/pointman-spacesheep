@@ -785,7 +785,6 @@ fn a_malformed_versions_cursor_fails_the_read_and_never_ends_the_history() {
 #[test]
 fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
     let (fake, board) = (Fake::new(), Board::with(vec![agent("scene", "s-1", 41)]));
-    fake.progress_named();
     fake.published("s-1");
     let node = spacesheep(&fake, &board, on()).start().unwrap();
     let run = |id: &str, state: &str, activity: &str| {
@@ -793,9 +792,7 @@ fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
                             "activity": activity});
         node.call("agent.run", params).unwrap();
     };
-    let steps = || -> Vec<String> {
-        fake.calls().into_iter().filter(|c| c.starts_with("talk progress") && !c.ends_with("--help")).collect()
-    };
+    let steps = || -> Vec<String> { fake.calls().into_iter().filter(|c| c.starts_with("talk-steps create")).collect() };
 
     // a run going as the message comes isn't the one that takes it
     run("run_1", "STATE_WORKING", "Before");
@@ -810,6 +807,9 @@ fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(
         steps(),
-        ["talk progress Editing header.css --session s-1 --to 7", "talk progress --done --session s-1 --to 7"]
+        [
+            "talk-steps create --session s-1 --text Editing header.css --reply-to 7",
+            "talk-steps create --session s-1 --done --reply-to 7"
+        ]
     );
 }

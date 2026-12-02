@@ -748,26 +748,23 @@ fn poster(h: Handle, status: Arc<Mutex<Status>>) -> Sender<Post> {
 }
 
 /// The Session tab's steps go out on a thread of their own, the newest for each page message at a time. A refusal
-/// (Talk off, nothing open on the page) is skipped, never tried again. `--to` names the message once the CLI's help
-/// says `talk progress` takes it.
+/// (Talk off, nothing open on the page) is skipped, never tried again. `--reply-to` names the message the run took.
 fn stepper(h: Handle, current: Current) -> Sender<progress::Call> {
     let (tx, rx) = mpsc::channel::<progress::Call>();
     std::thread::spawn(move || {
-        let mut named: Option<(Cli, bool)> = None;
         while let Ok(first) = rx.recv() {
             let mut due: BTreeMap<progress::Message, Option<String>> = BTreeMap::new();
             due.extend(std::iter::once(first).chain(rx.try_iter()));
             let Some(cli) = lock(&current).clone() else { continue };
-            if named.as_ref().is_none_or(|(c, _)| *c != cli) {
-                let help = cli::run(&cli, &["talk", "progress", "--help"], REPLY_TIMEOUT);
-                named = Some((cli.clone(), help.is_ok_and(|r| cli::answers_named(&r))));
-            }
-            let to_named = named.as_ref().is_some_and(|(_, n)| *n);
             for ((session, id), step) in due {
-                let id = id.filter(|_| to_named).map(|id| id.to_string());
-                let mut args = vec!["talk", "progress", step.as_deref().unwrap_or("--done"), "--session", &session];
+                let id = id.map(|id| id.to_string());
+                let mut args = vec!["talk-steps", "create", "--session", &session];
+                match step.as_deref() {
+                    Some(text) => args.extend(["--text", text]),
+                    None => args.push("--done"),
+                }
                 if let Some(id) = &id {
-                    args.extend(["--to", id.as_str()]);
+                    args.extend(["--reply-to", id.as_str()]);
                 }
                 match cli::run(&cli, &args, REPLY_TIMEOUT) {
                     Ok(r) if r.code == Some(0) => {}
