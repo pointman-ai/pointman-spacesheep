@@ -1,7 +1,7 @@
 //! What the tests share: the extension under the SDK's stand-in node, which answers `agents.sessions` from a
 //! state the test sets and keeps each `board.post`, with a fake `spacesheep` (a shell script that logs each call
 //! beside itself, prints what the test put there for each run of `talk listen`, then listens until it's stopped,
-//! printing whatever the test pushes; and answers `talk status`, `talk progress`, `list` and `versions` from files the test writes,
+//! printing whatever the test pushes; and answers `talk status`, `talk-steps create`, `list` and `versions` from files the test writes,
 //! and `keys create` and `keys save` as a signed-out machine signing itself in, a save failing when told to).
 //! No test reaches spacesheep.dev or the board.
 #![allow(dead_code)]
@@ -56,9 +56,8 @@ case "$1 $2" in
     done;;
   "talk reply")
     echo '{"ok": true, "id": 1}';;
-  "talk progress")
-    if [ "$3" = --help ]; then cat "$here/progress-help" 2>/dev/null; exit 0; fi
-    echo '{"ok": true, "open": true}';;
+  "talk-steps create")
+    echo '{"talk_step": {"shown": true}}';;
   "--help "*)
     if [ -f "$here/help" ]; then cat "$here/help"; else echo '    spacesheep talk reply <text> [--session ID]'; fi;;
   "talk status")
@@ -324,12 +323,6 @@ impl Fake {
     /// A CLI whose `talk reply` takes `--to`, the message it answers, as its help says.
     pub fn answers_named(&self) {
         std::fs::write(self.file("help"), "    spacesheep talk reply <text> [--session ID] [--to MESSAGE_ID]\n")
-            .unwrap();
-    }
-
-    /// A CLI whose `talk progress` takes `--to`, the message a step is for, as its help says.
-    pub fn progress_named(&self) {
-        std::fs::write(self.file("progress-help"), "    spacesheep talk progress <step> | --done [--to MESSAGE_ID]\n")
             .unwrap();
     }
 

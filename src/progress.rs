@@ -1,7 +1,7 @@
-//! What an agent is doing while it works on a page's message, on the page's Session tab (`spacesheep talk progress`).
+//! What an agent is doing while it works on a page's message, on the page's Session tab (`spacesheep talk-steps create`).
 //! The node says what each run of its agents is doing (`agent.run`). A message delivered to an agent is taken by its
 //! next run, the first one that starts after delivery, so a run already going when it came isn't shown. That run's
-//! activity becomes the page's step, and its end is `--done`.
+//! activity becomes the page's step (`--text`), and its end is `--done`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,7 +10,7 @@ pub const STEP_MAX: usize = 120;
 /// A message no run has taken within this long is forgotten.
 pub const WAIT_MAX: f64 = 3600.0;
 
-/// A page's message: its session, and the message's id when the listen line gave one (`--to`).
+/// A page's message: its session, and the message's id when the listen line gave one (`--reply-to`).
 pub type Message = (String, Option<i64>);
 /// One call to make: the page's message, and its step (None: `--done`).
 pub type Call = (Message, Option<String>);
