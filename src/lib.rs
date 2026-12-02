@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod pages;
+pub mod progress;
 pub mod said;
 pub mod signin;
 pub mod words;
