@@ -781,3 +781,35 @@ fn a_malformed_versions_cursor_fails_the_read_and_never_ends_the_history() {
     assert!(wait(WITHIN, || node.log().contains(why)), "{:?}\n{}", fake.calls(), node.log());
     assert_eq!(fake.listens("s-1"), 0, "{:?}", fake.calls());
 }
+
+#[test]
+fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
+    let (fake, board) = (Fake::new(), Board::with(vec![agent("scene", "s-1", 41)]));
+    fake.progress_named();
+    fake.published("s-1");
+    let node = spacesheep(&fake, &board, on()).start().unwrap();
+    let run = |id: &str, state: &str, activity: &str| {
+        let params = json!({"agent": {"name": "scene"}, "sessionId": "s-1", "run": {"id": id}, "state": state,
+                            "activity": activity});
+        node.call("agent.run", params).unwrap();
+    };
+    let steps = || -> Vec<String> {
+        fake.calls().into_iter().filter(|c| c.starts_with("talk progress") && !c.ends_with("--help")).collect()
+    };
+
+    // a run going as the message comes isn't the one that takes it
+    run("run_1", "STATE_WORKING", "Before");
+    assert!(wait(WITHIN, || fake.listens("s-1") >= 1), "{}", node.log());
+    fake.push("s-1", "{\"text\": \"make it blue\", \"id\": 7}\n");
+    board.wait_posts(WITHIN, |p| !p.is_empty());
+    run("run_1", "STATE_ENDED", "");
+    run("run_2", "STATE_WORKING", "Editing header.css");
+    assert!(wait(WITHIN, || !steps().is_empty()), "{}", node.log());
+    run("run_2", "STATE_ENDED", "");
+    assert!(wait(WITHIN, || steps().len() >= 2), "{}", node.log());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        steps(),
+        ["talk progress Editing header.css --session s-1 --to 7", "talk progress --done --session s-1 --to 7"]
+    );
+}
