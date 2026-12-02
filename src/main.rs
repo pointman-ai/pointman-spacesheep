@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use pointman_extension::convert;
 use pointman_extension::protocol::{
-    AgentsSessionsRequest, AgentsSessionsResponse, BoardPostRequest, CoreCallRequest, HealthCheckRequest,
-    HealthCheckResponse, HealthFixRequest, HealthFixResponse,
+    agent_run_request, AgentRunRequest, AgentsSessionsRequest, AgentsSessionsResponse, BoardPostRequest,
+    CoreCallRequest, HealthCheckRequest, HealthCheckResponse, HealthFixRequest, HealthFixResponse,
 };
 use pointman_extension::v1::health::{part::State, Action, Part};
 use pointman_extension::v1::ChannelRef;
@@ -32,6 +32,7 @@ use pointman_extension::{Extension, Handle, Job};
 use serde_json::{json, Value};
 use spacesheep::cli::{self, Cli, Via};
 use spacesheep::pages::{self, Known, Seen};
+use spacesheep::progress::{self, Progress};
 use spacesheep::said::{self, Reader, Said};
 use spacesheep::signin;
 use spacesheep::words::{self, clock, now};
@@ -179,7 +180,7 @@ fn sessions(answer: &AgentsSessionsResponse) -> Value {
         .map(|a| {
             let handle = a.agent.as_option().map(|h| h.name.clone()).unwrap_or_default();
             let channel = a.channel.as_option().and_then(|t| t.id.strip_prefix("ch_")?.parse::<i64>().ok());
-            json!({"handle": handle, "client": a.client, "session_id": a.session_id, "channel_id": channel.unwrap_or(0)})
+            json!({"handle": handle, "harness": a.harness, "session_id": a.session_id, "channel_id": channel.unwrap_or(0)})
         })
         .collect();
     json!({"agents": agents})
@@ -431,6 +432,8 @@ struct Status {
     /// The CLI's `talk reply` takes `--to`, the message it answers, as its help last said; and when it was read.
     answers_named: bool,
     helped_at: Option<f64>,
+    /// Which run works on which page's message, for the Session tab's steps (progress.rs).
+    progress: Progress,
 }
 
 /// The listeners' process groups, by session, kept in the state folder for the next start.
@@ -683,7 +686,13 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
             (None, None) => "",
         }
     ));
-    lock(status).last = Some((now(), who.clone()));
+    {
+        let mut st = lock(status);
+        st.last = Some((now(), who.clone()));
+        for t in &to {
+            st.progress.delivered(t, (agent.session.clone(), said::message_id(raw)), now());
+        }
+    }
     let post = words::post(&to, text);
     let context = words::context(
         &to,
@@ -733,6 +742,39 @@ fn poster(h: Handle, status: Arc<Mutex<Status>>) -> Sender<Post> {
             }
             lock(&status).posted =
                 last.map(|e| format!("a message for {} didn't reach channel {}: {e}", post.to, post.channel));
+        }
+    });
+    tx
+}
+
+/// The Session tab's steps go out on a thread of their own, the newest for each page message at a time. A refusal
+/// (Talk off, nothing open on the page) is skipped, never tried again. `--to` names the message once the CLI's help
+/// says `talk progress` takes it.
+fn stepper(h: Handle, current: Current) -> Sender<progress::Call> {
+    let (tx, rx) = mpsc::channel::<progress::Call>();
+    std::thread::spawn(move || {
+        let mut named: Option<(Cli, bool)> = None;
+        while let Ok(first) = rx.recv() {
+            let mut due: BTreeMap<progress::Message, Option<String>> = BTreeMap::new();
+            due.extend(std::iter::once(first).chain(rx.try_iter()));
+            let Some(cli) = lock(&current).clone() else { continue };
+            if named.as_ref().is_none_or(|(c, _)| *c != cli) {
+                let help = cli::run(&cli, &["talk", "progress", "--help"], REPLY_TIMEOUT);
+                named = Some((cli.clone(), help.is_ok_and(|r| cli::answers_named(&r))));
+            }
+            let to_named = named.as_ref().is_some_and(|(_, n)| *n);
+            for ((session, id), step) in due {
+                let id = id.filter(|_| to_named).map(|id| id.to_string());
+                let mut args = vec!["talk", "progress", step.as_deref().unwrap_or("--done"), "--session", &session];
+                if let Some(id) = &id {
+                    args.extend(["--to", id.as_str()]);
+                }
+                match cli::run(&cli, &args, REPLY_TIMEOUT) {
+                    Ok(r) if r.code == Some(0) => {}
+                    Ok(r) => h.log(format!("no step on session {session}'s page: {}", cli::refusal(&r))),
+                    Err(e) => h.log(format!("no step on session {session}'s page: {e}")),
+                }
+            }
         }
     });
     tx
@@ -1381,6 +1423,7 @@ fn main() -> anyhow::Result<()> {
     let status = Arc::new(Mutex::new(Status::default()));
     let posts = poster(h.clone(), status.clone());
     let lines = Lines::default();
+    let current = Current::default();
     let talk = Arc::new(Mutex::new(Talk {
         h: h.clone(),
         next: Instant::now(),
@@ -1397,7 +1440,7 @@ fn main() -> anyhow::Result<()> {
         scanning: Arc::new(AtomicBool::new(false)),
         scanned: None,
         look_now: Arc::new(AtomicBool::new(false)),
-        current: Current::default(),
+        current: current.clone(),
         copy: Arc::new(Mutex::new(None)),
         copied: None,
         installed_checked: None,
@@ -1412,6 +1455,18 @@ fn main() -> anyhow::Result<()> {
     ext.command("spacesheep.add", |_: &Job| {
         Ok(json!({"text": "A Spacesheep API key is added in the Pointman app, so it never goes in a post: type \
                            `/spacesheep add` there and paste it. It's on spacesheep.dev: Settings › API keys."}))
+    });
+
+    // what each run of the node's agents is doing: the Session tab's step while one works on a page's message
+    let (st, steps) = (status.clone(), stepper(h.clone(), current.clone()));
+    ext.on_notice(move |run: AgentRunRequest| {
+        let handle = run.agent.as_option().map(|a| a.name.as_str()).unwrap_or_default();
+        let id = run.run.as_option().map(|r| r.id.as_str()).unwrap_or_default();
+        let working = run.state.as_known() != Some(agent_run_request::State::STATE_ENDED);
+        if let Some(call) = lock(&st).progress.run(handle, id, working, &run.activity, now()) {
+            let _ = steps.send(call);
+        }
+        Ok(())
     });
 
     let st = status.clone();
