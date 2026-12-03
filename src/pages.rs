@@ -13,6 +13,45 @@ use serde_json::Value;
 pub const KEEP_DAYS: i64 = 30;
 pub const KEEP_MAX: usize = 500;
 
+/// A run that isn't from a page's publisher yet, doing what looks like a deploy, is kept this long at most: a run
+/// whose end never came.
+pub const DEPLOYING_MAX: f64 = 3600.0;
+
+/// Whether a run's activity (the node's words for its tool call: a Bash call's description, or the command) looks
+/// like publishing a page.
+pub fn deploying(activity: &str) -> bool {
+    let a = activity.to_lowercase();
+    ["spacesheep", "deploy", "publish"].iter().any(|w| a.contains(w))
+}
+
+/// Runs of sessions that haven't published a page yet, seen deploying (EXT-206): once that call is over (the run
+/// moves on to something else, or ends), the pages are read at once, so a session's first page gets its listener
+/// in seconds, not at the next five-minute read.
+#[derive(Debug, Clone, Default)]
+pub struct Deploys {
+    /// The activity each run was deploying with, and when, by run.
+    runs: BTreeMap<String, (String, f64)>,
+}
+
+impl Deploys {
+    /// The node's `agent.run` for `run`, from a session that `published` a page already or not: whether to read the
+    /// pages now.
+    pub fn run(&mut self, run: &str, working: bool, activity: &str, published: bool, at: f64) -> bool {
+        self.runs.retain(|_, (_, seen)| at - *seen < DEPLOYING_MAX);
+        let was = self.runs.remove(run);
+        if published {
+            return false;
+        }
+        let now = deploying(activity);
+        // a deploy is over when its run moves on to something else, or ends
+        let over = was.is_some_and(|(a, _)| !working || a != activity) || (!working && now);
+        if working && now {
+            self.runs.insert(run.to_string(), (activity.to_string(), at));
+        }
+        over
+    }
+}
+
 /// A space as `spaces list --json` gives it: its id, when it last changed, and its name (`@owner/slug`, its short
 /// link's path; "" when it has none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -299,6 +338,31 @@ mod tests {
     fn read(text: &str) -> Vec<(String, String)> {
         let v: serde_json::Value = serde_json::from_str(text).unwrap();
         sessions(v["versions"].as_array().unwrap())
+    }
+
+    #[test]
+    fn a_new_sessions_deploy_reads_the_pages_once_it_is_over() {
+        let mut d = Deploys::default();
+        // a deploy, then on to the next thing: read then, not while it runs
+        assert!(!d.run("r1", true, "Deploy the ALA-81 page to Spacesheep", false, 0.0));
+        assert!(!d.run("r1", true, "Deploy the ALA-81 page to Spacesheep", false, 5.0));
+        assert!(d.run("r1", true, "Posting in the channel", false, 20.0));
+        assert!(!d.run("r1", false, "Posting in the channel", false, 30.0), "once per deploy");
+        // a run that ends on its deploy, or deploys again after, reads again
+        assert!(!d.run("r2", true, "npx -y spacesheep@latest deploy page.html", false, 0.0));
+        assert!(d.run("r2", false, "npx -y spacesheep@latest deploy page.html", false, 9.0));
+        assert!(d.run("r3", false, "Publishing the report", false, 0.0));
+        assert!(!d.run("r7", true, "Deploy the page", false, 0.0));
+        assert!(d.run("r7", true, "Deploy the page again, fixed", false, 9.0), "a second deploy ends the first");
+        assert!(d.run("r7", true, "Posting the link", false, 19.0), "and is read once it's over too");
+        // a session that published already is listened for, and other work never reads
+        assert!(!d.run("r4", true, "Deploy the page", true, 0.0));
+        assert!(!d.run("r4", false, "Deploy the page", true, 9.0));
+        assert!(!d.run("r5", true, "Running the tests", false, 0.0));
+        assert!(!d.run("r5", false, "Running the tests", false, 9.0));
+        // a run whose end never came is forgotten
+        assert!(!d.run("r6", true, "Deploy the page", false, 0.0));
+        assert!(!d.run("r6", true, "Reading main.rs", false, DEPLOYING_MAX + 1.0));
     }
 
     #[test]
