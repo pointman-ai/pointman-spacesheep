@@ -222,19 +222,22 @@ impl Known {
     }
 
     /// What's kept after reading the latest list: every page in it, and each that has left it but changed in the last
-    /// KEEP_DAYS days (`now`: seconds since 1970); the KEEP_MAX most recently changed in all.
+    /// KEEP_DAYS days (`now`: seconds since 1970), the most recently changed of those while there are KEEP_MAX in all.
+    /// A listed page is never dropped: it would only be read again at once, every read.
     pub fn keep(&mut self, list: &[Space], now: i64) {
         let since = iso(now - KEEP_DAYS * 86_400);
+        let listed: std::collections::BTreeSet<&str> = list.iter().map(|s| s.id.as_str()).collect();
         self.0.retain(|id, p| {
-            list.iter().any(|s| &s.id == id) || p.updated_at.get(..since.len()).is_some_and(|at| at >= since.as_str())
+            listed.contains(id.as_str()) || p.updated_at.get(..since.len()).is_some_and(|at| at >= since.as_str())
         });
-        if self.0.len() > KEEP_MAX {
-            let mut newest: Vec<(String, String)> =
-                self.0.iter().map(|(id, p)| (p.updated_at.clone(), id.clone())).collect();
-            newest.sort_by(|a, b| b.cmp(a));
-            for (_, id) in newest.into_iter().skip(KEEP_MAX) {
-                self.0.remove(&id);
-            }
+        let mut left: Vec<(String, String)> = (self.0.iter())
+            .filter(|(id, _)| !listed.contains(id.as_str()))
+            .map(|(id, p)| (p.updated_at.clone(), id.clone()))
+            .collect();
+        left.sort_by(|a, b| b.cmp(a));
+        let room = KEEP_MAX.saturating_sub(self.0.len() - left.len());
+        for (_, id) in left.into_iter().skip(room) {
+            self.0.remove(&id);
         }
     }
 
@@ -583,6 +586,17 @@ mod tests {
         many.keep(&[], now);
         assert_eq!(many.0.len(), KEEP_MAX);
         assert!(many.0.contains_key("p0000") && !many.0.contains_key(&format!("p{:04}", KEEP_MAX)), "the newest kept");
+
+        // more pages listed than KEEP_MAX: every listed one stays (else the oldest are read again every time), and
+        // only those that left the list make room
+        let listed: Vec<Space> = (0..KEEP_MAX + 3)
+            .map(|i| Space { id: format!("p{i:04}"), updated_at: iso(now - i as i64), ..Default::default() })
+            .collect();
+        let mut all = Known(listed.iter().map(|s| (s.id.clone(), page(&s.updated_at, "s"))).collect());
+        all.0.insert("gone".into(), page(&iso(now), "s"));
+        all.keep(&listed, now);
+        assert_eq!(all.0.len(), KEEP_MAX + 3, "every listed page kept, the one that left dropped");
+        assert!(!all.0.contains_key("gone"));
     }
 
     /// Core's posts that link a page, oldest first: the first not by the extension's own robot gives the channel.
