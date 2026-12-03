@@ -3,7 +3,8 @@
 //!
 //! Every second on the `talk` lane: the account's Talk switch is read every minute (`talk status`; a machine that
 //! isn't signed in signs itself in with the vault's `spacesheep.key` first, signin.rs), the pages and
-//! who published them every five while it's on (`list` and `versions`, pages.rs), and a look is due every minute
+//! who published them every five while it's on (`list` and `versions`, pages.rs), and at once when a session with no page
+//! yet finishes a deploy (the node's `agent.run`, EXT-206), and a look is due every minute
 //! or as soon as either changes. A look, while the account's Talk is on: the node's `agents.sessions`, then a
 //! listener for each agent whose session published a page, with a channel, and none for the rest. A listener is a
 //! thread running `spacesheep talk listen --session <id>`, started again with a growing wait whenever it ends. Each
@@ -31,7 +32,7 @@ use pointman_extension::v1::ChannelRef;
 use pointman_extension::{Extension, Handle, Job};
 use serde_json::{json, Value};
 use spacesheep::cli::{self, Cli, Via};
-use spacesheep::pages::{self, Known, Seen};
+use spacesheep::pages::{self, Deploys, Known, Seen};
 use spacesheep::progress::{self, Progress};
 use spacesheep::said::{self, Reader, Said};
 use spacesheep::signin;
@@ -434,6 +435,8 @@ struct Status {
     helped_at: Option<f64>,
     /// Which run works on which page's message, for the Session tab's steps (progress.rs).
     progress: Progress,
+    /// Runs of sessions with no page yet, seen deploying: the pages are read as each deploy ends (EXT-206).
+    deploys: Deploys,
 }
 
 /// The listeners' process groups, by session, kept in the state folder for the next start.
@@ -798,6 +801,8 @@ struct Talk {
     tried: Arc<Mutex<Tried>>,
     scanning: Arc<AtomicBool>,
     scanned: Option<Instant>,
+    /// A session with no page yet has just deployed (EXT-206): read the pages at the next tick, not in five minutes.
+    pages_now: Arc<AtomicBool>,
     /// The account's switch or the publishers changed (on their own threads): look at the next tick.
     look_now: Arc<AtomicBool>,
     current: Current,
@@ -1076,11 +1081,14 @@ impl Talk {
     /// Who published the account's pages, read every five minutes on a thread of its own: each page's versions only
     /// when it has changed (pages.json keeps what's known). New publishers mean a look at once.
     fn read_pages(&mut self, cli: &Cli) {
-        if self.scanned.is_some_and(|at| at.elapsed() < scaled(PAGES_EVERY))
+        let asked = self.pages_now.load(Ordering::SeqCst);
+        if (!asked && self.scanned.is_some_and(|at| at.elapsed() < scaled(PAGES_EVERY)))
             || self.scanning.swap(true, Ordering::SeqCst)
         {
             return;
         }
+        // an ask while a read runs stays for the next: that read may have listed the pages before the deploy
+        self.pages_now.store(false, Ordering::SeqCst);
         self.scanned = Some(Instant::now());
         let (h, status, scanning, look_now, cli, file) = (
             self.h.clone(),
@@ -1421,6 +1429,7 @@ fn main() -> anyhow::Result<()> {
     let posts = poster(h.clone(), status.clone());
     let lines = Lines::default();
     let current = Current::default();
+    let pages_now = Arc::new(AtomicBool::new(false));
     let talk = Arc::new(Mutex::new(Talk {
         h: h.clone(),
         next: Instant::now(),
@@ -1436,6 +1445,7 @@ fn main() -> anyhow::Result<()> {
         tried: Arc::new(Mutex::new(Tried::default())),
         scanning: Arc::new(AtomicBool::new(false)),
         scanned: None,
+        pages_now: pages_now.clone(),
         look_now: Arc::new(AtomicBool::new(false)),
         current: current.clone(),
         copy: Arc::new(Mutex::new(None)),
@@ -1460,7 +1470,12 @@ fn main() -> anyhow::Result<()> {
         let handle = run.agent.as_option().map(|a| a.name.as_str()).unwrap_or_default();
         let id = run.run.as_option().map(|r| r.id.as_str()).unwrap_or_default();
         let working = run.state.as_known() != Some(agent_run_request::State::STATE_ENDED);
-        if let Some(call) = lock(&st).progress.run(handle, id, working, &run.activity, now()) {
+        let mut status = lock(&st);
+        let published = status.publishers.contains(&run.session_id);
+        if status.deploys.run(id, working, &run.activity, published, now()) {
+            pages_now.store(true, Ordering::SeqCst);
+        }
+        if let Some(call) = status.progress.run(handle, id, working, &run.activity, now()) {
             let _ = steps.send(call);
         }
         Ok(())
