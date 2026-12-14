@@ -38,7 +38,7 @@ rules = ["Bash(spacesheep:*)", "Bash(npx -y spacesheep@latest:*)"]
 network = true                   # spacesheep.dev, through its CLI
 agents = true                    # agents.sessions: each agent's session and latest channel
 post = true                      # board.post: each message, as a post in the agent's channel
-read = true                      # core.call GET /v1/node/ext/posts: the channel a page's link was first posted in
+read = true                      # core.call GET /v1/node/ext/posts: the channel a page's link was first posted in; members/{handle}: who takes a finished agent's page
 secrets = ["spacesheep.key"]     # the API key that signs each node in (EXT-132); only ever in the CLI's environment
 
 [[credentials]]

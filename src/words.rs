@@ -82,6 +82,23 @@ pub fn post(to: &[String], text: &str) -> String {
     format!("{to}\n\n{f}\n{text}\n{f}{cut}")
 }
 
+/// A finished agent's page comment that calls nobody else, passed on (EXT-214): it asks `to` to take it over or hand
+/// it on, and names the finished agent in code, so the post never wakes it.
+pub fn passed(to: &str, gone: &str, text: &str) -> String {
+    let comment = post(&[], text);
+    format!("@{to} `@{gone}` has finished, so no agent answers its page now. Please take this over, or hand it on.{comment}")
+}
+
+/// Who takes over a finished agent's page (EXT-214), from core's `members/{handle}` answer for it: the agent that
+/// despawned it, else the agent that spawned it; never a person, nor the finished agent itself. None: James is asked.
+pub fn taker(member: &serde_json::Value, gone: &str) -> Option<String> {
+    ["despawned_by", "spawned_by"].iter().find_map(|k| {
+        let by = &member[k];
+        let handle = by["handle"].as_str().filter(|h| by["kind"] == "agent" && *h != gone && handle_ok(h))?;
+        Some(handle.to_string())
+    })
+}
+
 /// Context lives in a separate block. Fence the pin and the earlier comments too: quoted page text is never a
 /// mention or an instruction.
 #[allow(clippy::too_many_arguments)]

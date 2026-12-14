@@ -97,8 +97,9 @@ sessionpipe. The spec: https://spacesheep.dev/@james/spacesheep-talk-through-the
   recently. Only sessions an agent here once had count: every node reads the same account's pages, so another node's
   agents and the person's own sessions are left alone. When the page's agent is still here in a new session, its
   messages reach the agent in the page's own channel, as on a page of its current session; replies still name the page's
-  own session. Otherwise a message that calls agents reaches them in the page's channel, and one that calls nobody gets
-  a reply on the page saying the agent has finished and how to ask another.
+  own session. Otherwise a message that calls agents reaches them in the page's channel. One that calls nobody else is
+  posted there too, asking the agent that despawned the page's agent to take it over or hand it on (else the agent that
+  spawned it, else James: core's `members/{handle}` read says who), and the page gets a reply saying where it went.
 - **A session that ends before its page is found:** the page scan runs every five minutes, so a session can end
   before its page is listed. Sessions seen here stay in `agents.json` for 30 minutes after they were last seen, and a
   page's publisher stays while its page is kept (at most 1,000 others, oldest first out; state from before 0.8.1

@@ -80,6 +80,8 @@ const LINKED_POSTS: &str = "/v1/node/ext/posts";
 const LINKED_LIMIT: u32 = 50;
 const LINKED_TIMEOUT: Duration = Duration::from_secs(10);
 const ROBOT: &str = "spacesheep";
+/// One member, with who spawned and despawned it (EXT-214).
+const MEMBERS: &str = "/v1/node/ext/members/";
 /// A session id as Spacesheep's CLI takes one (lib/talk.js's SESSION_RE).
 fn session_ok(s: &str) -> bool {
     (1..=128).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "._:-".contains(c))
@@ -637,7 +639,8 @@ fn page_of(agent: &Agent) -> String {
 
 /// A message on `agent`'s page goes to whom it's for: the agents it starts by calling, else the page's agent, in
 /// the page's channel. A finished agent can't answer, so its page's message reaches only the other agents it calls;
-/// one that calls nobody else gets a reply on the page saying how to ask.
+/// one that calls nobody else is passed to the agent that despawned or spawned it, else James, and the page is told
+/// where it went (EXT-214).
 fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &Sender<Post>, status: &Mutex<Status>) {
     // the comments above it in its comment thread: a reply that only calls an agent in has its request there
     let earlier = said::earlier(text, raw);
@@ -648,25 +651,10 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
     if agent.gone {
         to.retain(|t| *t != agent.handle);
     }
-    if to.is_empty() {
-        h.log(format!("a message on {} nobody here can take: answering on the page", page_of(agent)));
-        let answer = format!(
-            "{} has finished, so no agent answers this page now. To ask another, start a new comment with \
-             @session @pm.<agent>, like @session @pm.search.",
-            agent.handle
-        );
-        let to = answers.map(|id| id.to_string());
-        let mut args = vec!["talk", "reply", "--session", agent.session.as_str()];
-        if let Some(to) = &to {
-            args.extend(["--to", to.as_str()]);
-        }
-        args.push(answer.as_str());
-        match cli::run(cli, &args, REPLY_TIMEOUT) {
-            Ok(r) if r.code == Some(0) => {}
-            Ok(r) => h.log(format!("the reply on {} didn't go: {}", page_of(agent), r.stderr)),
-            Err(e) => h.log(format!("the reply on {} didn't go: {e}", page_of(agent))),
-        }
-        return;
+    let passed = to.is_empty();
+    if passed {
+        to.push(taker(h, &agent.handle).unwrap_or_else(|| "james".into()));
+        h.log(format!("a message on {} nobody here can take: passing it to @{}", page_of(agent), to[0]));
     }
     let who = to.iter().map(|t| format!("@{t}")).collect::<Vec<_>>().join(" ");
     // the page's own channel: the one its link was first posted in (EXT-150); else the one it was published from;
@@ -696,7 +684,7 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
             st.progress.delivered(t, (agent.session.clone(), said::message_id(raw)), now());
         }
     }
-    let post = words::post(&to, text);
+    let post = if passed { words::passed(&to[0], &agent.handle, text) } else { words::post(&to, text) };
     let context = words::context(
         &to,
         &agent.handle,
@@ -708,6 +696,40 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
         earlier.as_deref(),
     );
     let _ = posts.send(Post { channel, to: who, text: post, link: said::link(raw), context });
+    if passed {
+        let answer =
+            format!("@{} has finished; I've passed this to @{} in the page's Pointman channel.", agent.handle, to[0]);
+        let to = answers.map(|id| id.to_string());
+        let mut args = vec!["talk", "reply", "--session", agent.session.as_str()];
+        if let Some(to) = &to {
+            args.extend(["--to", to.as_str()]);
+        }
+        args.push(answer.as_str());
+        match cli::run(cli, &args, REPLY_TIMEOUT) {
+            Ok(r) if r.code == Some(0) => {}
+            Ok(r) => h.log(format!("the reply on {} didn't go: {}", page_of(agent), r.stderr)),
+            Err(e) => h.log(format!("the reply on {} didn't go: {e}", page_of(agent))),
+        }
+    }
+}
+
+/// Who takes over a finished agent's page (EXT-214): core's `members/{handle}` read for it, then [`words::taker`].
+/// None when there's no agent to ask, or core can't say (a node or core from before it).
+fn taker(h: &Handle, gone: &str) -> Option<String> {
+    let ask = CoreCallRequest { method: "GET".into(), path: format!("{MEMBERS}{gone}"), ..Default::default() };
+    match h.request_timeout(&ask, LINKED_TIMEOUT) {
+        Ok(answer) if answer.status == 200 => {
+            words::taker(&answer.body.as_option().map(convert::from_proto).unwrap_or(Value::Null), gone)
+        }
+        Ok(answer) => {
+            h.log(format!("core couldn't say who spawned or despawned @{gone} ({})", answer.status));
+            None
+        }
+        Err(e) => {
+            h.log(format!("couldn't ask core who spawned or despawned @{gone}: {e:#}"));
+            None
+        }
+    }
 }
 
 /// Posts go out one at a time, in order, each tried POST_TRIES times.
