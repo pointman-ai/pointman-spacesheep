@@ -488,7 +488,7 @@ fn a_pages_messages_go_where_its_link_was_first_posted() {
 }
 
 #[test]
-fn a_finished_agents_page_reaches_only_the_agents_it_calls() {
+fn a_finished_agents_page_reaches_the_agents_it_calls_else_whoever_despawned_or_spawned_it() {
     let board = Board::with(vec![agent("docrules", "s-d", 41), agent("editor", "s-e", 50)]);
     let fake = Fake::new();
     fake.published("s-d");
@@ -508,16 +508,46 @@ fn a_finished_agents_page_reaches_only_the_agents_it_calls() {
     assert!(text.starts_with(header), "{text}");
     assert_eq!(mentioned(text), ["editor"], "{text}");
 
-    // calling nobody, or only docrules: no post, and a reply on the page saying how to ask
-    fake.push("s-d", &format!("{}\n", json!({"message": "@pm.docrules hello"})));
-    assert!(
-        wait(WITHIN, || fake.calls().iter().any(|c| c.starts_with("talk reply --session s-d docrules has finished"))),
-        "{:?}\n{}",
-        fake.calls(),
-        node.log()
-    );
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(board.posts().len(), 1, "nothing posted for a finished agent");
+    // calling nobody, or only docrules: passed on in the page's channel (EXT-214), to the agent that despawned it,
+    // else the agent that spawned it, else the person who despawned or spawned it, else nobody by name; never a
+    // robot, nor docrules; and the page says where it went
+    let by = |h: &str, kind: &str| json!({"handle": h, "kind": kind});
+    let cases = [
+        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("loupe", "agent")}), Some("loupe")),
+        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("ana", "human")}), Some("patchbay")),
+        (json!({"spawned_by": by("ana", "human"), "despawned_by": by("ben", "human")}), Some("ben")),
+        (json!({"spawned_by": by("ana", "human"), "despawned_by": by("board", "robot")}), Some("ana")),
+        (json!({"spawned_by": by("docrules", "agent"), "despawned_by": by("board", "robot")}), None),
+    ];
+    for (n, (member, taker)) in cases.into_iter().enumerate() {
+        *board.member.lock().unwrap() = Some(member);
+        let words = if n % 2 == 0 { "@pm.docrules hello" } else { "make the table wider" };
+        fake.push("s-d", &format!("{}\n", json!({"message": words, "id": 30 + n})));
+        let got = board.wait_posts(WITHIN, |p| p.len() == n + 2);
+        assert_eq!(got.len(), n + 2, "{}", node.log());
+        assert_eq!(got[n + 1]["channel_id"], 41, "the page's own channel");
+        let text = got[n + 1]["text"].as_str().unwrap();
+        let start = taker.map(|t| format!("@{t} ")).unwrap_or_default();
+        assert!(text.starts_with(&format!("{start}`@docrules` has finished")), "{text}");
+        assert!(text.ends_with(&format!("```\n{words}\n```")), "the comment, quoted: {text}");
+        let context = got[n + 1]["blocks"][0]["text"]["markdown"].as_str().unwrap();
+        assert!(context.contains("`@docrules`'s page") && context.contains("--session s-d"), "{context}");
+        assert_eq!(mentioned(&format!("{text}\n{context}")), Vec::from_iter(taker), "{text}");
+        let to = taker.map(|t| format!("@{t} in ")).unwrap_or_default();
+        let reply = format!("talk reply --session s-d @docrules has finished; I've passed this to {to}the page's");
+        assert!(wait(WITHIN, || fake.calls().iter().any(|c| c.starts_with(&reply))), "{:?}", fake.calls());
+    }
+    let asked: Vec<Value> = board.core_calls().into_iter().filter(|c| c["method"] == "GET").collect();
+    assert!(asked.iter().any(|c| c["path"] == "/v1/node/ext/members/docrules"), "{asked:?}");
+
+    // a node or core from before it: posted, mentioning nobody
+    *board.member.lock().unwrap() = None;
+    fake.push("s-d", &format!("{}\n", json!({"message": "anyone?"})));
+    let got = board.wait_posts(WITHIN, |p| p.len() == 7);
+    let text = got.get(6).and_then(|p| p["text"].as_str()).unwrap_or_default();
+    assert!(text.starts_with("`@docrules` has finished"), "{got:?}");
+    assert!(mentioned(text).is_empty(), "{text}");
+    assert!(node.log().contains("core couldn't say who spawned or despawned @docrules (404)"), "{}", node.log());
 }
 
 #[test]
@@ -561,7 +591,7 @@ fn the_reply_names_the_message_it_answers_once_the_cli_can() {
             board.set_agents(vec![]);
             assert!(wait(WITHIN, || node.log().contains("listening on @scene's page (finished)")), "{}", node.log());
             fake.push("s-1", &format!("{}\n", json!({"message": "hello", "id": 20})));
-            let reply = "talk reply --session s-1 --to 20 scene has finished";
+            let reply = "talk reply --session s-1 --to 20 @scene has finished";
             assert!(wait(WITHIN, || fake.calls().iter().any(|c| c.starts_with(reply))), "{:?}", fake.calls());
         }
     }

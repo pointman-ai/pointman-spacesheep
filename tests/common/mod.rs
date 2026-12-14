@@ -363,6 +363,8 @@ pub struct Board {
     pub linked: Arc<Mutex<Option<Value>>>,
     /// Each `core.call` asked, as its params.
     pub calls: Arc<Mutex<Vec<Value>>>,
+    /// Core's answer to `core.call GET /v1/node/ext/members/{handle}` (EXT-214); None: a 404.
+    pub member: Arc<Mutex<Option<Value>>>,
 }
 
 impl Board {
@@ -410,7 +412,7 @@ pub fn spacesheep(fake: &Fake, board: &Board, settings: Value) -> StandIn {
 /// The extension under a stand-in node, with this PATH.
 pub fn spacesheep_on(path_var: &str, board: &Board, settings: Value) -> StandIn {
     let (agents, posts) = (board.agents.clone(), board.posts.clone());
-    let (linked, calls) = (board.linked.clone(), board.calls.clone());
+    let (linked, calls, member) = (board.linked.clone(), board.calls.clone(), board.member.clone());
     StandIn::new(ROOT)
         .binary(env!("CARGO_BIN_EXE_spacesheep"))
         .settings(settings)
@@ -422,7 +424,13 @@ pub fn spacesheep_on(path_var: &str, board: &Board, settings: Value) -> StandIn 
         .env("POINTMAN_SPACESHEEP_FASTER", FASTER)
         .method("agents.sessions", move |_| Ok(json!({"agents": *agents.lock().unwrap()})))
         .method("core.call", move |params| {
-            calls.lock().unwrap().push(params);
+            calls.lock().unwrap().push(params.clone());
+            if params["path"].as_str().is_some_and(|p| p.starts_with("/v1/node/ext/members/")) {
+                return Ok(match member.lock().unwrap().clone() {
+                    Some(body) => json!({"status": 200, "body": body}),
+                    None => json!({"status": 404, "body": {"error": {"message": "no such member"}}}),
+                });
+            }
             match linked.lock().unwrap().clone() {
                 Some(body) => Ok(json!({"status": 200, "body": body})),
                 None => anyhow::bail!("spacesheep may not call GET /v1/node/ext/posts on core"),
