@@ -83,19 +83,30 @@ pub fn post(to: &[String], text: &str) -> String {
 }
 
 /// A finished agent's page comment that calls nobody else, passed on (EXT-214): it asks `to` to take it over or hand
-/// it on, and names the finished agent in code, so the post never wakes it.
-pub fn passed(to: &str, gone: &str, text: &str) -> String {
+/// it on, and names the finished agent in code, so the post never wakes it. With nobody to ask, it mentions nobody:
+/// whoever reads the channel can take it.
+pub fn passed(to: Option<&str>, gone: &str, text: &str) -> String {
     let comment = post(&[], text);
-    format!("@{to} `@{gone}` has finished, so no agent answers its page now. Please take this over, or hand it on.{comment}")
+    match to {
+        Some(to) => format!(
+            "@{to} `@{gone}` has finished, so no agent answers its page now. Please take this over, or hand it on.{comment}"
+        ),
+        None => format!(
+            "`@{gone}` has finished, so no agent answers its page now. Anyone here can take this over.{comment}"
+        ),
+    }
 }
 
 /// Who takes over a finished agent's page (EXT-214), from core's `members/{handle}` answer for it: the agent that
-/// despawned it, else the agent that spawned it; never a person, nor the finished agent itself. None: James is asked.
+/// despawned it, else the agent that spawned it, else the person who despawned or spawned it; never a robot, nor the
+/// finished agent itself. None: the post mentions nobody.
 pub fn taker(member: &serde_json::Value, gone: &str) -> Option<String> {
-    ["despawned_by", "spawned_by"].iter().find_map(|k| {
-        let by = &member[k];
-        let handle = by["handle"].as_str().filter(|h| by["kind"] == "agent" && *h != gone && handle_ok(h))?;
-        Some(handle.to_string())
+    ["agent", "human"].iter().find_map(|kind| {
+        ["despawned_by", "spawned_by"].iter().find_map(|k| {
+            let by = &member[k];
+            let handle = by["handle"].as_str().filter(|h| by["kind"] == *kind && *h != gone && handle_ok(h))?;
+            Some(handle.to_string())
+        })
     })
 }
 

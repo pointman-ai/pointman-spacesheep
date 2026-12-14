@@ -509,13 +509,15 @@ fn a_finished_agents_page_reaches_the_agents_it_calls_else_whoever_despawned_or_
     assert_eq!(mentioned(text), ["editor"], "{text}");
 
     // calling nobody, or only docrules: passed on in the page's channel (EXT-214), to the agent that despawned it,
-    // else the agent that spawned it, else James; never a person, nor docrules; and the page says where it went
+    // else the agent that spawned it, else the person who despawned or spawned it, else nobody by name; never a
+    // robot, nor docrules; and the page says where it went
     let by = |h: &str, kind: &str| json!({"handle": h, "kind": kind});
     let cases = [
-        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("loupe", "agent")}), "loupe"),
-        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("james", "human")}), "patchbay"),
-        (json!({"spawned_by": by("james", "human"), "despawned_by": by("board", "robot")}), "james"),
-        (json!({"spawned_by": by("docrules", "agent"), "despawned_by": null}), "james"),
+        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("loupe", "agent")}), Some("loupe")),
+        (json!({"spawned_by": by("patchbay", "agent"), "despawned_by": by("ana", "human")}), Some("patchbay")),
+        (json!({"spawned_by": by("ana", "human"), "despawned_by": by("ben", "human")}), Some("ben")),
+        (json!({"spawned_by": by("ana", "human"), "despawned_by": by("board", "robot")}), Some("ana")),
+        (json!({"spawned_by": by("docrules", "agent"), "despawned_by": by("board", "robot")}), None),
     ];
     for (n, (member, taker)) in cases.into_iter().enumerate() {
         *board.member.lock().unwrap() = Some(member);
@@ -525,23 +527,26 @@ fn a_finished_agents_page_reaches_the_agents_it_calls_else_whoever_despawned_or_
         assert_eq!(got.len(), n + 2, "{}", node.log());
         assert_eq!(got[n + 1]["channel_id"], 41, "the page's own channel");
         let text = got[n + 1]["text"].as_str().unwrap();
-        assert!(text.starts_with(&format!("@{taker} `@docrules` has finished")), "{text}");
+        let start = taker.map(|t| format!("@{t} ")).unwrap_or_default();
+        assert!(text.starts_with(&format!("{start}`@docrules` has finished")), "{text}");
         assert!(text.ends_with(&format!("```\n{words}\n```")), "the comment, quoted: {text}");
         let context = got[n + 1]["blocks"][0]["text"]["markdown"].as_str().unwrap();
         assert!(context.contains("`@docrules`'s page") && context.contains("--session s-d"), "{context}");
-        assert_eq!(mentioned(&format!("{text}\n{context}")), [taker], "{text}");
-        let reply =
-            format!("talk reply --session s-d @docrules has finished; I've passed this to @{taker} in the page's");
+        assert_eq!(mentioned(&format!("{text}\n{context}")), Vec::from_iter(taker), "{text}");
+        let to = taker.map(|t| format!("@{t} in ")).unwrap_or_default();
+        let reply = format!("talk reply --session s-d @docrules has finished; I've passed this to {to}the page's");
         assert!(wait(WITHIN, || fake.calls().iter().any(|c| c.starts_with(&reply))), "{:?}", fake.calls());
     }
     let asked: Vec<Value> = board.core_calls().into_iter().filter(|c| c["method"] == "GET").collect();
     assert!(asked.iter().any(|c| c["path"] == "/v1/node/ext/members/docrules"), "{asked:?}");
 
-    // a node or core from before it: James is asked
+    // a node or core from before it: posted, mentioning nobody
     *board.member.lock().unwrap() = None;
     fake.push("s-d", &format!("{}\n", json!({"message": "anyone?"})));
-    let got = board.wait_posts(WITHIN, |p| p.len() == 6);
-    assert!(got.get(5).is_some_and(|p| p["text"].as_str().unwrap().starts_with("@james `@docrules`")), "{got:?}");
+    let got = board.wait_posts(WITHIN, |p| p.len() == 7);
+    let text = got.get(6).and_then(|p| p["text"].as_str()).unwrap_or_default();
+    assert!(text.starts_with("`@docrules` has finished"), "{got:?}");
+    assert!(mentioned(text).is_empty(), "{text}");
     assert!(node.log().contains("core couldn't say who spawned or despawned @docrules (404)"), "{}", node.log());
 }
 

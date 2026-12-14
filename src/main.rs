@@ -639,8 +639,8 @@ fn page_of(agent: &Agent) -> String {
 
 /// A message on `agent`'s page goes to whom it's for: the agents it starts by calling, else the page's agent, in
 /// the page's channel. A finished agent can't answer, so its page's message reaches only the other agents it calls;
-/// one that calls nobody else is passed to the agent that despawned or spawned it, else James, and the page is told
-/// where it went (EXT-214).
+/// one that calls nobody else is passed to the agent that despawned or spawned it, else the person who did, else to
+/// nobody by name, and the page is told where it went (EXT-214).
 fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &Sender<Post>, status: &Mutex<Status>) {
     // the comments above it in its comment thread: a reply that only calls an agent in has its request there
     let earlier = said::earlier(text, raw);
@@ -653,10 +653,19 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
     }
     let passed = to.is_empty();
     if passed {
-        to.push(taker(h, &agent.handle).unwrap_or_else(|| "james".into()));
-        h.log(format!("a message on {} nobody here can take: passing it to @{}", page_of(agent), to[0]));
+        to.extend(taker(h, &agent.handle));
+        h.log(match to.first() {
+            Some(t) => format!("a message on {} nobody here can take: passing it to @{t}", page_of(agent)),
+            None => format!(
+                "a message on {} nobody here can take, nor anyone it can be passed to: posting it",
+                page_of(agent)
+            ),
+        });
     }
-    let who = to.iter().map(|t| format!("@{t}")).collect::<Vec<_>>().join(" ");
+    let who = match to.is_empty() {
+        true => "nobody by name".into(),
+        false => to.iter().map(|t| format!("@{t}")).collect::<Vec<_>>().join(" "),
+    };
     // the page's own channel: the one its link was first posted in (EXT-150); else the one it was published from;
     // else, for a page not read yet, its agent's latest
     let page = said::page(raw);
@@ -684,7 +693,11 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
             st.progress.delivered(t, (agent.session.clone(), said::message_id(raw)), now());
         }
     }
-    let post = if passed { words::passed(&to[0], &agent.handle, text) } else { words::post(&to, text) };
+    let post = if passed {
+        words::passed(to.first().map(String::as_str), &agent.handle, text)
+    } else {
+        words::post(&to, text)
+    };
     let context = words::context(
         &to,
         &agent.handle,
@@ -697,8 +710,12 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
     );
     let _ = posts.send(Post { channel, to: who, text: post, link: said::link(raw), context });
     if passed {
-        let answer =
-            format!("@{} has finished; I've passed this to @{} in the page's Pointman channel.", agent.handle, to[0]);
+        let answer = match to.first() {
+            Some(t) => {
+                format!("@{} has finished; I've passed this to @{t} in the page's Pointman channel.", agent.handle)
+            }
+            None => format!("@{} has finished; I've passed this to the page's Pointman channel.", agent.handle),
+        };
         let to = answers.map(|id| id.to_string());
         let mut args = vec!["talk", "reply", "--session", agent.session.as_str()];
         if let Some(to) = &to {
