@@ -69,7 +69,7 @@ pub fn add(table: &mut Table, row: Row) {
 /// The post's words: the page and how many messages. No handle, so it mentions nobody.
 pub fn text(table: &Table) -> String {
     let n = table.rows.len();
-    let name = if table.name.is_empty() { "a Spacesheep page".to_string() } else { format!("`{}`", table.name) };
+    let name = if table.name.is_empty() { "a Spacesheep page".to_string() } else { format!("`{}`", table.name.replace('`', "'")) };
     format!("{n} message{} from {name}", if n == 1 { "" } else { "s" })
 }
 

@@ -408,6 +408,15 @@ impl Board {
             std::thread::sleep(Duration::from_millis(25));
         }
     }
+
+    /// As wait_posts, the messages alone: a page's table posts (a List block) left out, its replies kept (EXT-231).
+    pub fn wait_messages(&self, within: Duration, test: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let messages = |posts: &[Value]| -> Vec<Value> {
+            let table = |p: &Value| p["blocks"].as_array().is_some_and(|b| b.iter().any(|b| b.get("list").is_some()));
+            posts.iter().filter(|p| !table(p)).cloned().collect()
+        };
+        messages(&self.wait_posts(within, |p| test(&messages(p))))
+    }
 }
 
 /// The extension under a stand-in node, with the fake CLI and these settings (none: `on()`).
