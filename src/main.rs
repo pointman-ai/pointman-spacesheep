@@ -797,11 +797,14 @@ fn board_post(
 /// posted leaves the message a post of its own, as before.
 fn poster(h: Handle, status: Arc<Mutex<Status>>) -> Sender<Post> {
     let (tx, rx) = mpsc::channel::<Post>();
-    let file = h.state_dir().join("tables.json");
-    let mut tables: Tables =
-        serde_json::from_str(&std::fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
     std::thread::spawn(move || {
+        // read once the first post comes: the state folder is known only after the node's hello
+        let (mut file, mut tables) = (std::path::PathBuf::new(), Tables::default());
         for post in rx {
+            if file.as_os_str().is_empty() {
+                file = h.state_dir().join("tables.json");
+                tables = serde_json::from_str(&std::fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
+            }
             let context = json!({"text": {"markdown": post.context}});
             let mut table = post.row.and_then(|(page, name, row)| {
                 let key = table::key(&page, post.channel);
