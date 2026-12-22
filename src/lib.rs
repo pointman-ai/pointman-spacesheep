@@ -9,4 +9,5 @@ pub mod pages;
 pub mod progress;
 pub mod said;
 pub mod signin;
+pub mod table;
 pub mod words;
