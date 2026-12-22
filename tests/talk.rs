@@ -859,17 +859,24 @@ fn a_pages_messages_are_one_table_post_edited_with_a_row_each_and_a_reply_each_t
 
     let posts = board.posts();
     assert_eq!(posts.len(), 3, "a table, then a reply for each: {posts:?}");
-    assert_eq!((posts[0]["in_thread"].clone(), posts[0]["text"].as_str().unwrap()), (Value::Null, "1 message from a Spacesheep page"));
+    assert_eq!(
+        (posts[0]["in_thread"].clone(), posts[0]["text"].as_str().unwrap()),
+        (Value::Null, "1 message from a Spacesheep page")
+    );
     assert!(mentioned(posts[0]["text"].as_str().unwrap()).is_empty(), "the table mentions nobody");
     for reply in &posts[1..] {
         assert_eq!(reply["in_thread"], "post_1001");
         assert_eq!(mentioned(reply["text"].as_str().unwrap()), ["scene"], "each reply wakes its agent");
     }
     let last = board.updates().pop().unwrap();
-    assert_eq!((last["post"].as_str(), last["text"].as_str()), (Some("post_1001"), Some("2 messages from a Spacesheep page")));
+    assert_eq!(
+        (last["post"].as_str(), last["text"].as_str()),
+        (Some("post_1001"), Some("2 messages from a Spacesheep page"))
+    );
     let list = &last["blocks"][0]["list"];
     assert_eq!((list["limit"].clone(), list["page"].clone()), (json!(3), json!(10)));
-    let rows: Vec<_> = list["items"].as_array().unwrap().iter().map(|i| (i["title"].clone(), i["link"].clone())).collect();
+    let rows: Vec<_> =
+        list["items"].as_array().unwrap().iter().map(|i| (i["title"].clone(), i["link"].clone())).collect();
     assert_eq!(
         rows,
         [
