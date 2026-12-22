@@ -56,6 +56,12 @@ sessionpipe. The spec: https://spacesheep.dev/@james/spacesheep-talk-through-the
   5 s, doubling to 5 minutes. An agent with a new session, or Talk turned off, has its listener stopped. Each
   listener is a process group of its own, kept in the state folder (`listeners.json`), so a restart stops any left
   from a crash.
+- **One table per page** (EXT-231): a page's messages in a channel are one post from the robot, a row each, the
+  newest first: three shown, then "Show more" opens pages of ten with Previous and Next, as a spawn roster does. The
+  extension edits it as each message comes (`board.update`, node 0.6.6); a row opens its message. An edit wakes
+  nobody, so each message is also a reply in the table's thread, as the post below, and the agent answers there.
+  A page's table takes new rows while its newest is under an hour old; then the next message starts a new one. The
+  tables are kept in `tables.json` in the state folder. A message that names no page is a post of its own.
 - **Each message** is a `board.post` in the page's own channel, as the extension's robot account: the channel the
   page's link was first posted in (EXT-150). The extension asks core for the posts that link the page, by its
   `/space/<id>` link and its short `@owner/slug` one, oldest first, as its robot may read them (`permissions.read`,

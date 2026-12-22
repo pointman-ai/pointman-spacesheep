@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 use pointman_extension::convert;
 use pointman_extension::protocol::{
     agent_run_request, AgentRunRequest, AgentsSessionsRequest, AgentsSessionsResponse, BoardPostRequest,
-    CoreCallRequest, HealthCheckRequest, HealthCheckResponse, HealthFixRequest, HealthFixResponse,
+    BoardUpdateRequest, CoreCallRequest, HealthCheckRequest, HealthCheckResponse, HealthFixRequest, HealthFixResponse,
 };
 use pointman_extension::v1::health::{part::State, Action, Part};
-use pointman_extension::v1::ChannelRef;
+use pointman_extension::v1::{ChannelRef, PostRef};
 use pointman_extension::{Extension, Handle, Job};
 use serde_json::{json, Value};
 use spacesheep::cli::{self, Cli, Via};
@@ -36,6 +36,7 @@ use spacesheep::pages::{self, Deploys, Known, Seen};
 use spacesheep::progress::{self, Progress};
 use spacesheep::said::{self, Reader, Said};
 use spacesheep::signin;
+use spacesheep::table::{self, Tables};
 use spacesheep::words::{self, clock, now};
 
 /// How often a look is checked for.
@@ -478,6 +479,8 @@ struct Post {
     /// the page it was written on, at the comment (EXT-83): a chip under the post that opens it
     link: Option<String>,
     context: String,
+    /// its page (id and name) and its row in that page's table here (EXT-231)
+    row: Option<(String, String, table::Row)>,
 }
 
 /// What a listener's thread shares with the look that started it.
@@ -708,7 +711,12 @@ fn deliver(h: &Handle, cli: &Cli, agent: &Agent, text: &str, raw: &str, posts: &
         pin,
         earlier.as_deref(),
     );
-    let _ = posts.send(Post { channel, to: who, text: post, link: said::link(raw), context });
+    let row = page.map(|p| {
+        let id = said::message_id(raw).map_or_else(|| now().to_string(), |i| i.to_string());
+        let comment = said::asked_in(raw).as_deref() == Some("a comment on the page");
+        (p, name, table::Row { id, who: to.clone(), words: table::first_line(text), comment, at: now(), reply: None })
+    });
+    let _ = posts.send(Post { channel, to: who, text: post, link: said::link(raw), context, row });
     if passed {
         let answer = match to.first() {
             Some(t) => {
@@ -749,41 +757,97 @@ fn taker(h: &Handle, gone: &str) -> Option<String> {
     }
 }
 
-/// Posts go out one at a time, in order, each tried POST_TRIES times.
+/// Tries `ask` POST_TRIES times, POST_AGAIN apart: its answer, or the last error.
+fn tried<R: pointman_extension::Request>(h: &Handle, ask: &R) -> Result<R::Response, String> {
+    let mut last = String::new();
+    for attempt in 0..POST_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(scaled(POST_AGAIN));
+        }
+        match h.request(ask) {
+            Ok(answer) => return Ok(answer),
+            Err(e) => last = format!("{e:#}"),
+        }
+    }
+    Err(last)
+}
+
+/// A post in `channel`, or a reply in its thread `in_thread`: its id.
+fn board_post(
+    h: &Handle,
+    channel: i64,
+    in_thread: Option<&str>,
+    text: &str,
+    blocks: Vec<Value>,
+    links: Vec<String>,
+) -> Result<String, String> {
+    let ask = BoardPostRequest {
+        channel: ChannelRef { id: format!("ch_{channel}"), ..Default::default() }.into(),
+        in_thread: in_thread.map(|id| PostRef { id: id.into(), ..Default::default() }).into(),
+        text: text.into(),
+        blocks: blocks.into_iter().map(|b| serde_json::from_value(b).expect("block encodes")).collect(),
+        links,
+        ..Default::default()
+    };
+    tried(h, &ask).map(|answer| answer.post.id.clone())
+}
+
+/// Posts go out one at a time, in order. A message on a page is a reply in that page's table here, whose row is then
+/// added by an edit (EXT-231); a new table is posted first when the page has none taking rows. A table that can't be
+/// posted leaves the message a post of its own, as before.
 fn poster(h: Handle, status: Arc<Mutex<Status>>) -> Sender<Post> {
     let (tx, rx) = mpsc::channel::<Post>();
     std::thread::spawn(move || {
+        // read once the first post comes: the state folder is known only after the node's hello
+        let (mut file, mut tables) = (std::path::PathBuf::new(), Tables::default());
         for post in rx {
-            let mut last = None;
-            for attempt in 0..POST_TRIES {
-                if attempt > 0 {
-                    std::thread::sleep(scaled(POST_AGAIN));
+            if file.as_os_str().is_empty() {
+                file = h.state_dir().join("tables.json");
+                tables = serde_json::from_str(&std::fs::read_to_string(&file).unwrap_or_default()).unwrap_or_default();
+            }
+            let context = json!({"text": {"markdown": post.context}});
+            let mut table = post.row.and_then(|(page, name, row)| {
+                let key = table::key(&page, post.channel);
+                let id = match table::fresh(&mut tables, &key, row.at) {
+                    Some(t) => Ok(t.post.clone()),
+                    None => {
+                        let t = table::Table { post: String::new(), name, rows: vec![row.clone()] };
+                        let blocks = vec![table::block(&t, post.channel)];
+                        board_post(&h, post.channel, None, &table::text(&t), blocks, vec![]).inspect(|id| {
+                            tables.insert(key.clone(), table::Table { post: id.clone(), rows: vec![], ..t });
+                        })
+                    }
+                };
+                id.map_err(|e| h.log(format!("couldn't post page {page}'s table in channel {}: {e}", post.channel)))
+                    .ok()
+                    .map(|id| (key, id, row))
+            });
+            let thread = table.as_ref().map(|(_, id, _)| id.as_str());
+            let sent =
+                board_post(&h, post.channel, thread, &post.text, vec![context], post.link.iter().cloned().collect());
+            match &sent {
+                Ok(id) => {
+                    h.log(format!("posted the message for {} in channel {}: message {id}", post.to, post.channel))
                 }
-                let ask = BoardPostRequest {
-                    channel: ChannelRef { id: format!("ch_{}", post.channel), ..Default::default() }.into(),
-                    text: post.text.clone(),
-                    blocks: vec![serde_json::from_value(json!({"text": {"markdown": post.context}}))
-                        .expect("text block encodes")],
-                    links: post.link.iter().cloned().collect(),
+                Err(e) => h.log(format!("couldn't post the message for {} in channel {}: {e}", post.to, post.channel)),
+            }
+            if let (Some((key, id, mut row)), Ok(reply)) = (table.take(), &sent) {
+                row.reply = Some(reply.clone());
+                let t = tables.get_mut(&key).expect("its table is kept");
+                table::add(t, row);
+                let ask = BoardUpdateRequest {
+                    post: PostRef { id: id.clone(), ..Default::default() }.into(),
+                    text: table::text(t),
+                    blocks: vec![serde_json::from_value(table::block(t, post.channel)).expect("block encodes")],
                     ..Default::default()
                 };
-                match h.request(&ask) {
-                    Ok(answer) => {
-                        h.log(format!(
-                            "posted the message for {} in channel {}: message {}",
-                            post.to, post.channel, answer.post.id
-                        ));
-                        last = None;
-                        break;
-                    }
-                    Err(e) => last = Some(format!("{e:#}")),
+                if let Err(e) = tried(&h, &ask) {
+                    h.log(format!("couldn't add the row to table {id} in channel {}: {e}", post.channel));
                 }
-            }
-            if let Some(e) = &last {
-                h.log(format!("couldn't post the message for {} in channel {}: {e}", post.to, post.channel));
+                let _ = std::fs::write(&file, json!(tables).to_string());
             }
             lock(&status).posted =
-                last.map(|e| format!("a message for {} didn't reach channel {}: {e}", post.to, post.channel));
+                sent.err().map(|e| format!("a message for {} didn't reach channel {}: {e}", post.to, post.channel));
         }
     });
     tx

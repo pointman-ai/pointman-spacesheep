@@ -22,7 +22,7 @@ fn a_comment_keeps_its_words_and_moves_pin_and_reply_into_context() {
     let url = "https://spacesheep.dev/space/page?comment=comment-1";
     let message = format!("{words}\n\n---\nThe owner of the page “Title” ({url}) wrote this as a comment on it, to you. It is pinned to a block reading: @other ```quoted```.\nEarlier in that comment thread (quoted for context):\n- someone: old words for @cairn\nYour answer is posted as a reply; use your own session.");
     fake.push("s-1", &format!("{}\n", json!({"message": message, "space_url": "https://spacesheep.dev/space/page", "asked_in": "a comment on the page", "id": 19})));
-    let got = board.wait_posts(WITHIN, |p| !p.is_empty());
+    let got = board.wait_messages(WITHIN, |p| !p.is_empty());
     assert_eq!(got.len(), 1, "{}", node.log());
     let text = got[0]["text"].as_str().unwrap();
     assert!(text.contains(words), "{text}");
@@ -431,13 +431,13 @@ fn a_pages_messages_stay_in_the_channel_it_was_published_from() {
     std::thread::sleep(Duration::from_millis(2500)); // a look or two
     let on_page = json!({"message": "is this still right?", "space_uuid": "page-s-1", "id": 7});
     fake.push("s-1", &format!("{on_page}\n"));
-    let got = board.wait_posts(WITHIN, |p| !p.is_empty());
+    let got = board.wait_messages(WITHIN, |p| !p.is_empty());
     assert_eq!(got.len(), 1, "{}", node.log());
     assert_eq!(got[0]["channel_id"], 41, "the page's own channel: {}", node.log());
 
     // a message whose page isn't known goes to scene's latest channel, as before
     fake.push("s-1", &format!("{MESSAGE}\n"));
-    let got = board.wait_posts(WITHIN, |p| p.len() == 2);
+    let got = board.wait_messages(WITHIN, |p| p.len() == 2);
     assert_eq!(got.len(), 2, "{}", node.log());
     assert_eq!(got[1]["channel_id"], 52);
 }
@@ -461,7 +461,7 @@ fn a_pages_messages_go_where_its_link_was_first_posted() {
     let url = "https://spacesheep.dev/space/page-s-1";
     let on_page = |n: i64| format!("{}\n", json!({"message": format!("note {n}"), "space_url": url, "id": n}));
     fake.push("s-1", &on_page(7));
-    let got = board.wait_posts(WITHIN, |p| !p.is_empty());
+    let got = board.wait_messages(WITHIN, |p| !p.is_empty());
     assert_eq!(got.len(), 1, "{}", node.log());
     assert_eq!(got[0]["channel_id"], 77, "where its link was first posted: {}", node.log());
     assert!(node.log().contains("posting it in channel 77, where the page's link was first posted"), "{}", node.log());
@@ -475,14 +475,14 @@ fn a_pages_messages_go_where_its_link_was_first_posted() {
     // no post links it: where it was published
     board.links(json!({"posts": []}));
     fake.push("s-1", &on_page(8));
-    let got = board.wait_posts(WITHIN, |p| p.len() == 2);
+    let got = board.wait_messages(WITHIN, |p| p.len() == 2);
     assert_eq!(got.get(1).map(|p| p["channel_id"].clone()), Some(json!(41)), "{}", node.log());
     assert!(node.log().contains("no post links page page-s-1"), "{}", node.log());
 
     // a node from before EXT-151 refuses the call: the same
     *board.linked.lock().unwrap() = None;
     fake.push("s-1", &on_page(9));
-    let got = board.wait_posts(WITHIN, |p| p.len() == 3);
+    let got = board.wait_messages(WITHIN, |p| p.len() == 3);
     assert_eq!(got.get(2).map(|p| p["channel_id"].clone()), Some(json!(41)), "{}", node.log());
     assert!(node.log().contains("couldn't ask core where page page-s-1's link was posted"), "{}", node.log());
 }
@@ -840,6 +840,48 @@ fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
         [
             "talk-steps create --session s-1 --text Editing header.css --reply-to 7",
             "talk-steps create --session s-1 --done --reply-to 7"
+        ]
+    );
+}
+
+#[test]
+fn a_pages_messages_are_one_table_post_edited_with_a_row_each_and_a_reply_each_that_wakes() {
+    // EXT-231: a table post for the page, then each message a reply in its thread (an edit wakes nobody), and the
+    // table edited to hold a row for each, the newest first, three shown then pages of ten
+    let (fake, board) = (Fake::new(), Board::with(vec![agent("scene", "s-1", 41)]));
+    fake.published("s-1");
+    let said = |words: &str, id: i64| json!({"message": words, "space_uuid": "pg-1", "id": id}).to_string() + "\n";
+    fake.prints("s-1", &said("make the candle light\nmore realistic", 7));
+    let node = spacesheep(&fake, &board, on()).start().unwrap();
+    assert!(wait(WITHIN, || board.updates().len() == 1), "{}", node.log());
+    fake.push("s-1", &said("and the curtains", 8));
+    assert!(wait(WITHIN, || board.updates().len() == 2), "{}", node.log());
+
+    let posts = board.posts();
+    assert_eq!(posts.len(), 3, "a table, then a reply for each: {posts:?}");
+    assert_eq!(
+        (posts[0]["in_thread"].clone(), posts[0]["text"].as_str().unwrap()),
+        (Value::Null, "1 message from a Spacesheep page")
+    );
+    assert!(mentioned(posts[0]["text"].as_str().unwrap()).is_empty(), "the table mentions nobody");
+    for reply in &posts[1..] {
+        assert_eq!(reply["in_thread"], "post_1001");
+        assert_eq!(mentioned(reply["text"].as_str().unwrap()), ["scene"], "each reply wakes its agent");
+    }
+    let last = board.updates().pop().unwrap();
+    assert_eq!(
+        (last["post"].as_str(), last["text"].as_str()),
+        (Some("post_1001"), Some("2 messages from a Spacesheep page"))
+    );
+    let list = &last["blocks"][0]["list"];
+    assert_eq!((list["limit"].clone(), list["page"].clone()), (json!(3), json!(10)));
+    let rows: Vec<_> =
+        list["items"].as_array().unwrap().iter().map(|i| (i["title"].clone(), i["link"].clone())).collect();
+    assert_eq!(
+        rows,
+        [
+            (json!("and the curtains"), json!("pointman://channel/41?post=post_1003")),
+            (json!("make the candle light"), json!("pointman://channel/41?post=post_1002")),
         ]
     );
 }
