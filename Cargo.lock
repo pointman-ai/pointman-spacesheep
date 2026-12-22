@@ -316,7 +316,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "pointman-extension"
 version = "0.10.0"
-source = "git+https://github.com/pointman-ai/pointman-extension?rev=a28e138a79193c6096da93dab39db60b32fcbd6b#a28e138a79193c6096da93dab39db60b32fcbd6b"
+source = "git+https://github.com/pointman-ai/pointman-extension?tag=v0.10.0#e6311bece460bd80a913b964f8b8b440d7dfb7f8"
 dependencies = [
  "anyhow",
  "buffa",
