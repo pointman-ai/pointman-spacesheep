@@ -17,10 +17,10 @@
 [extension]
 id = "spacesheep"
 name = "Spacesheep"
-version = "0.12.3"
+version = "0.13.0"
 publisher = "aurelio"
 summary = "Publish pages and sites to Spacesheep from any agent, with its CLI, and talk to an agent from its page's Session tab."
-node = ">=0.5.0,<1"
+node = ">=0.6.6,<1"   # board.update: a page's table post edited (EXT-231)
 platforms = ["macos-arm64", "macos-x86_64", "linux-x86_64", "linux-arm64"]
 # its robot account's face (@spacesheep, Pointman's EXT-85): the Spacesheep sheep
 avatar = "avatar.png"
@@ -37,7 +37,7 @@ files = ["references"]           # how to write a page (pages.md), its checker (
 rules = ["Bash(spacesheep:*)", "Bash(npx -y spacesheep@latest:*)"]
 network = true                   # spacesheep.dev, through its CLI
 agents = true                    # agents.sessions: each agent's session and latest channel
-post = true                      # board.post: each message, as a post in the agent's channel
+post = true                      # board.post and board.update: a page's table post in its channel, each message a reply in its thread
 read = true                      # core.call GET /v1/node/ext/posts: the channel a page's link was first posted in; members/{handle}: who takes a finished agent's page
 secrets = ["spacesheep.key"]     # the API key that signs each node in (EXT-132); only ever in the CLI's environment
 

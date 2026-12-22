@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use pointman_extension::protocol::{BoardPostRequest, BoardPostResponse};
+use pointman_extension::protocol::{BoardPostRequest, BoardPostResponse, BoardUpdateRequest, BoardUpdateResponse};
 use pointman_extension::testing::StandIn;
 use pointman_extension::v1::PostRef;
 use serde_json::{json, Value};
@@ -365,6 +365,8 @@ pub struct Board {
     pub calls: Arc<Mutex<Vec<Value>>>,
     /// Core's answer to `core.call GET /v1/node/ext/members/{handle}` (EXT-214); None: a 404.
     pub member: Arc<Mutex<Option<Value>>>,
+    /// Each `board.update` (EXT-231): the post edited, its text and blocks.
+    pub updates: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Board {
@@ -385,6 +387,10 @@ impl Board {
     /// Core answers the posts that link a page with this body (`{posts: [...]}`).
     pub fn links(&self, body: Value) {
         *self.linked.lock().unwrap() = Some(body);
+    }
+
+    pub fn updates(&self) -> Vec<Value> {
+        self.updates.lock().unwrap().clone()
     }
 
     pub fn core_calls(&self) -> Vec<Value> {
@@ -413,6 +419,7 @@ pub fn spacesheep(fake: &Fake, board: &Board, settings: Value) -> StandIn {
 pub fn spacesheep_on(path_var: &str, board: &Board, settings: Value) -> StandIn {
     let (agents, posts) = (board.agents.clone(), board.posts.clone());
     let (linked, calls, member) = (board.linked.clone(), board.calls.clone(), board.member.clone());
+    let updates = board.updates.clone();
     StandIn::new(ROOT)
         .binary(env!("CARGO_BIN_EXE_spacesheep"))
         .settings(settings)
@@ -440,9 +447,15 @@ pub fn spacesheep_on(path_var: &str, board: &Board, settings: Value) -> StandIn 
             let mut posts = posts.lock().unwrap();
             // each post as the tests read it: its channel's number and its text
             let channel = post.channel.as_option().and_then(|t| t.id.strip_prefix("ch_")?.parse::<i64>().ok());
-            posts.push(json!({"channel_id": channel, "text": post.text, "blocks": post.blocks, "links": post.links}));
+            let thread = post.in_thread.as_option().map(|t| t.id.clone());
+            posts.push(json!({"channel_id": channel, "text": post.text, "blocks": post.blocks, "links": post.links, "in_thread": thread}));
             let id = PostRef { id: format!("post_{}", 1000 + posts.len()), ..Default::default() };
             Ok(BoardPostResponse { post: id.into(), ..Default::default() })
+        })
+        .on(move |edit: BoardUpdateRequest| {
+            let post = edit.post.as_option().map(|p| p.id.clone());
+            updates.lock().unwrap().push(json!({"post": post, "text": edit.text, "blocks": edit.blocks}));
+            Ok(BoardUpdateResponse { post: edit.post.clone(), ..Default::default() })
         })
 }
 

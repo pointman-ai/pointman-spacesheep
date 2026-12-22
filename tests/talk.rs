@@ -843,3 +843,38 @@ fn the_run_that_takes_a_pages_message_shows_its_steps_on_the_page() {
         ]
     );
 }
+
+#[test]
+fn a_pages_messages_are_one_table_post_edited_with_a_row_each_and_a_reply_each_that_wakes() {
+    // EXT-231: a table post for the page, then each message a reply in its thread (an edit wakes nobody), and the
+    // table edited to hold a row for each, the newest first, three shown then pages of ten
+    let (fake, board) = (Fake::new(), Board::with(vec![agent("scene", "s-1", 41)]));
+    fake.published("s-1");
+    let said = |words: &str, id: i64| json!({"message": words, "space_uuid": "pg-1", "id": id}).to_string() + "\n";
+    fake.prints("s-1", &said("make the candle light\nmore realistic", 7));
+    let node = spacesheep(&fake, &board, on()).start().unwrap();
+    assert!(wait(WITHIN, || board.updates().len() == 1), "{}", node.log());
+    fake.push("s-1", &said("and the curtains", 8));
+    assert!(wait(WITHIN, || board.updates().len() == 2), "{}", node.log());
+
+    let posts = board.posts();
+    assert_eq!(posts.len(), 3, "a table, then a reply for each: {posts:?}");
+    assert_eq!((posts[0]["in_thread"].clone(), posts[0]["text"].as_str().unwrap()), (Value::Null, "1 message from a Spacesheep page"));
+    assert!(mentioned(posts[0]["text"].as_str().unwrap()).is_empty(), "the table mentions nobody");
+    for reply in &posts[1..] {
+        assert_eq!(reply["in_thread"], "post_1001");
+        assert_eq!(mentioned(reply["text"].as_str().unwrap()), ["scene"], "each reply wakes its agent");
+    }
+    let last = board.updates().pop().unwrap();
+    assert_eq!((last["post"].as_str(), last["text"].as_str()), (Some("post_1001"), Some("2 messages from a Spacesheep page")));
+    let list = &last["blocks"][0]["list"];
+    assert_eq!((list["limit"].clone(), list["page"].clone()), (json!(3), json!(10)));
+    let rows: Vec<_> = list["items"].as_array().unwrap().iter().map(|i| (i["title"].clone(), i["link"].clone())).collect();
+    assert_eq!(
+        rows,
+        [
+            (json!("and the curtains"), json!("pointman://channel/41?post=post_1003")),
+            (json!("make the candle light"), json!("pointman://channel/41?post=post_1002")),
+        ]
+    );
+}
