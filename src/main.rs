@@ -48,7 +48,8 @@ const EVERY: Duration = Duration::from_secs(60);
 const STATUS_EVERY: Duration = Duration::from_secs(60);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(90);
 /// The pages of agents that have finished (despawned, or moved on to a new session) listened on, at most: the
-/// pages changed most recently. Each listener is a process.
+/// pages changed most recently, each on its latest session only, so one page that many sessions pushed doesn't take
+/// every place. Each listener is a process.
 const GONE_PAGES: usize = 10;
 /// How long a reply on a page may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -222,9 +223,15 @@ fn remember(r: &mut Remembered, answer: &Value, publishers: Option<&[String]>, a
 }
 
 /// Listen on current publishing sessions and remembered earlier ones from this node, most recently changed
-/// first, up to GONE_PAGES. A continuing owner uses its current channel; a departed owner is marked gone.
+/// first (`latest`: each page's latest session), up to GONE_PAGES. A continuing owner uses its current channel; a
+/// departed owner is marked gone.
 /// Unknown and other-node sessions stay out. Also report publishers without a channel and current nonpublishers.
-fn wanted(answer: &Value, publishers: &[String], remembered: &Remembered) -> (Vec<Agent>, Vec<String>, usize) {
+fn wanted(
+    answer: &Value,
+    publishers: &[String],
+    latest: &[String],
+    remembered: &Remembered,
+) -> (Vec<Agent>, Vec<String>, usize) {
     let (mut agents, mut waiting, mut others) = (Vec::<Agent>::new(), Vec::new(), 0);
     let current: Vec<&str> =
         answer["agents"].as_array().into_iter().flatten().filter_map(|a| a["session_id"].as_str()).collect();
@@ -248,7 +255,7 @@ fn wanted(answer: &Value, publishers: &[String], remembered: &Remembered) -> (Ve
             (why, _) => waiting.push(why.unwrap_or_default()),
         }
     }
-    let gone = publishers
+    let gone = latest
         .iter()
         .filter(|p| !current.contains(&p.as_str()))
         .filter_map(|p| Some((p, remembered.get(p)?)))
@@ -418,6 +425,8 @@ struct Status {
     /// The sessions that published a page, the most recently changed page's first, as last read; when, and what
     /// went wrong reading them.
     publishers: Vec<String>,
+    /// Each page's latest session, in the same order.
+    latest: Vec<String>,
     /// Each page's own channel, where its messages go, by the page's id: the channel it was published from (EXT-128).
     page_channels: BTreeMap<String, i64>,
     /// Each listed page's name (`@owner/slug`, its short link's path), by its id, as the pages were last read.
@@ -1073,9 +1082,9 @@ impl Talk {
                 return;
             }
         };
-        let (publishers, read) = {
+        let (publishers, latest, read) = {
             let st = lock(&self.status);
-            (st.publishers.clone(), st.pages_at.is_some() && st.pages_problem.is_none())
+            (st.publishers.clone(), st.latest.clone(), st.pages_at.is_some() && st.pages_problem.is_none())
         };
         if remember(&mut self.remembered, &answer, read.then_some(publishers.as_slice()), now() as u64) {
             let _ = std::fs::write(self.state.join("agents.json"), remembered_json(&self.remembered));
@@ -1083,7 +1092,7 @@ impl Talk {
         if moved(&mut self.history, &answer, &self.remembered, now() as i64) {
             let _ = std::fs::write(self.state.join("threads.json"), json!(self.history).to_string());
         }
-        let (agents, waiting, others) = wanted(&answer, &publishers, &self.remembered);
+        let (agents, waiting, others) = wanted(&answer, &publishers, &latest, &self.remembered);
         {
             let mut st = lock(&self.status);
             st.problem = None;
@@ -1223,11 +1232,12 @@ impl Talk {
             let got = publishers(&h, &cli, &file, &seen);
             let mut st = lock(&status);
             match got {
-                Ok((who, page_channels, page_names)) => {
-                    if who != st.publishers {
+                Ok((who, latest, page_channels, page_names)) => {
+                    if who != st.publishers || latest != st.latest {
                         look_now.store(true, Ordering::SeqCst);
                     }
                     st.publishers = who;
+                    st.latest = latest;
                     st.page_channels = page_channels;
                     st.page_names = page_names;
                     st.pages_at = Some(now());
@@ -1270,8 +1280,8 @@ impl Talk {
 }
 
 /// What a read of the pages gives: the sessions that published them (see [`Known::publishers`]), each page's
-/// channel where it was published, and each listed page's name, by the page's id.
-type PagesRead = (Vec<String>, BTreeMap<String, i64>, BTreeMap<String, String>);
+/// latest one, its channel where it was published, and each listed page's name, by the page's id.
+type PagesRead = (Vec<String>, Vec<String>, BTreeMap<String, i64>, BTreeMap<String, String>);
 
 /// Who published the account's latest pages (`list --json`), each page's versions read only when it has changed; and
 /// each page's own channel, where it's known (`seen`: where each session here has run).
@@ -1283,7 +1293,7 @@ fn publishers(h: &Handle, cli: &Cli, file: &std::path::Path, seen: &Seen) -> Res
     let stale: Vec<&pages::Space> = list.iter().filter(|s| known.stale(s)).collect();
     for space in stale {
         match versions(cli, &space.id) {
-            Ok(got) => known.read(space, pages::sessions(&got)),
+            Ok(got) => known.read(space, pages::sessions(&got), pages::latest(&got)),
             Err(why) => h.log(format!("couldn't read who published page {}: {why}", space.id)),
         }
     }
@@ -1291,7 +1301,7 @@ fn publishers(h: &Handle, cli: &Cli, file: &std::path::Path, seen: &Seen) -> Res
         h.log(format!("page {page}'s messages go to channel {channel}, where it was published"));
     }
     let _ = std::fs::write(file, known.to_json());
-    Ok((known.publishers(), known.channels(), names))
+    Ok((known.publishers(), known.latest(), known.channels(), names))
 }
 
 /// The channel `page`'s link was first posted in, by anyone the extension's robot may read about (EXT-150): core's
@@ -1627,7 +1637,7 @@ mod tests {
         // s-gone: docrules', here once; s-nixos: an agent alive on another node; s-james: James's own session
         let publishers: Vec<String> = ["s-1", "s-4", "s 5", "s-gone", "s-nixos", "s-james"].map(String::from).into();
         let remembered = Remembered::from([("s-gone".to_string(), ("docrules".to_string(), 41, 0))]);
-        let (agents, waiting, others) = wanted(&answer, &publishers, &remembered);
+        let (agents, waiting, others) = wanted(&answer, &publishers, &publishers, &remembered);
         assert_eq!(
             agents,
             [
@@ -1645,13 +1655,28 @@ mod tests {
             ]
         );
         assert_eq!(others, 2, "quiet and fresh");
-        assert!(wanted(&answer, &[], &Remembered::new()).0.is_empty());
+        assert!(wanted(&answer, &[], &[], &Remembered::new()).0.is_empty());
         let many: Vec<String> = (0..20).map(|i| format!("gone-{i}")).collect();
         let all: Remembered = many.iter().map(|s| (s.clone(), ("old".to_string(), 7, 0))).collect();
-        let (agents, _, _) = wanted(&answer, &many, &all);
+        let (agents, _, _) = wanted(&answer, &many, &many, &all);
         assert_eq!(agents.len(), GONE_PAGES, "finished agents' pages, the newest {GONE_PAGES} only");
         assert!(agents.iter().all(|a| a.gone) && agents[0].session == "gone-0");
-        assert!(wanted(&answer, &many, &Remembered::new()).0.is_empty(), "nobody here ever had them");
+        assert!(wanted(&answer, &many, &many, &Remembered::new()).0.is_empty(), "nobody here ever had them");
+    }
+
+    #[test]
+    fn a_page_many_sessions_pushed_takes_one_place() {
+        // a game republished from twelve sessions, newest change first, then a page published once before it
+        let game: Vec<(String, String)> = (0..12).map(|i| (format!("game-{i}"), String::new())).collect();
+        let known = Known(BTreeMap::from([
+            ("game".to_string(), pages::Page::new("2027-01-01T01:59:14Z", game)),
+            ("doc".to_string(), pages::Page::new("2027-01-01T01:30:00Z", vec![("doc-1".to_string(), String::new())])),
+        ]));
+        let all = known.publishers();
+        let r: Remembered = all.iter().map(|s| (s.clone(), ("old".to_string(), 7, 0))).collect();
+        let (agents, _, _) = wanted(&json!({"agents": []}), &all, &known.latest(), &r);
+        let on: Vec<&str> = agents.iter().map(|a| a.session.as_str()).collect();
+        assert_eq!(on, ["game-11", "doc-1"], "the session each page's messages go to, once a page");
     }
 
     #[test]
@@ -1688,12 +1713,12 @@ mod tests {
         let mut r = remembered_from(&remembered_json(&r), 1100);
         let publishers = vec!["publish-session".to_string()];
         remember(&mut r, &moved, Some(&publishers), 1300);
-        let selected = wanted(&moved, &publishers, &r).0;
+        let selected = wanted(&moved, &publishers, &publishers, &r).0;
         assert_eq!(
             selected,
             vec![Agent { handle: "builder".into(), session: "publish-session".into(), channel: 42, gone: false }]
         );
-        let ended = wanted(&json!({"agents":[]}), &publishers, &r).0;
+        let ended = wanted(&json!({"agents":[]}), &publishers, &publishers, &r).0;
         assert!(ended[0].gone && ended[0].channel == 41, "a departed owner remains a finished page");
         remember(&mut r, &moved, Some(&publishers), 10_000);
         assert!(r.contains_key("publish-session"), "a discovered publisher survives the grace period");

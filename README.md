@@ -100,7 +100,8 @@ sessionpipe. The spec: https://spacesheep.dev/@james/spacesheep-talk-through-the
   one.
 - **Pages from an earlier session** (its agent despawned, or moved on to a new session): the extension remembers each
   agent's session and channel (`agents.json` in the state folder) and keeps listening on the 10 such pages changed most
-  recently. Only sessions an agent here once had count: every node reads the same account's pages, so another node's
+  recently, each on its latest session only (the one its messages go to), so a page many sessions published takes one
+  place. Only sessions an agent here once had count: every node reads the same account's pages, so another node's
   agents and the person's own sessions are left alone. When the page's agent is still here in a new session, its
   messages reach the agent in the page's own channel, as on a page of its current session; replies still name the page's
   own session. Otherwise a message that calls agents reaches them in the page's channel. One that calls nobody else is

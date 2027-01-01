@@ -121,6 +121,18 @@ pub fn sessions(versions: &[Value]) -> Vec<(String, String)> {
     out
 }
 
+/// The session that pushed the newest version, where a page's messages go: not [`sessions`]' last when an earlier one
+/// came back to the page.
+pub fn latest(versions: &[Value]) -> Option<String> {
+    let id = |x: &&Value| x["client"]["session_id"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    versions
+        .iter()
+        .filter(|x| id(x).is_some())
+        .min_by_key(|x| std::cmp::Reverse(x["created_at"].as_str().and_then(secs).unwrap_or(i64::MAX)))
+        .as_ref()
+        .and_then(id)
+}
+
 /// Where this node has seen each of its sessions' agents run, for a page's own channel (EXT-128).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Seen {
@@ -163,6 +175,8 @@ impl Seen {
 pub struct Page {
     pub updated_at: String,
     pub sessions: Vec<String>,
+    /// The newest version's session, where its messages go ("" in a page kept before 0.13.0: the last of `sessions`).
+    pub latest: String,
     /// When each session's first version was pushed (Spacesheep's `created_at`).
     pub pushed: BTreeMap<String, String>,
     /// Whether `sessions` is in the versions' order: a page kept before 0.8.2 isn't, so its versions are read again
@@ -177,7 +191,7 @@ impl Page {
     pub fn new(updated_at: &str, sessions: Vec<(String, String)>) -> Page {
         let pushed = sessions.iter().filter(|(_, at)| !at.is_empty()).cloned().collect();
         let sessions = sessions.into_iter().map(|(s, _)| s).collect();
-        Page { updated_at: updated_at.to_string(), sessions, pushed, ordered: true, channel: 0 }
+        Page { updated_at: updated_at.to_string(), sessions, latest: String::new(), pushed, ordered: true, channel: 0 }
     }
 }
 
@@ -199,8 +213,9 @@ impl Known {
                 .flatten()
                 .filter_map(|(s, at)| Some((s.clone(), at.as_str()?.to_string())))
                 .collect();
+            let latest = p["latest"].as_str().unwrap_or("").to_string();
             let (ordered, channel) = (channel.is_some(), channel.unwrap_or(0));
-            Some((id.clone(), Page { updated_at, sessions, pushed, ordered, channel }))
+            Some((id.clone(), Page { updated_at, sessions, latest, pushed, ordered, channel }))
         });
         Known(pages.collect())
     }
@@ -214,6 +229,9 @@ impl Known {
                 if p.ordered {
                     page["thread"] = p.channel.into();
                     page["pushed"] = serde_json::json!(p.pushed);
+                }
+                if !p.latest.is_empty() {
+                    page["latest"] = p.latest.as_str().into();
                 }
                 (id.clone(), page)
             })
@@ -247,9 +265,12 @@ impl Known {
     }
 
     /// Its versions read again: its new sessions, the channel it was published from kept.
-    pub fn read(&mut self, s: &Space, sessions: Vec<(String, String)>) {
+    pub fn read(&mut self, s: &Space, sessions: Vec<(String, String)>, latest: Option<String>) {
         let channel = self.0.get(&s.id).map(|p| p.channel).unwrap_or(0);
-        self.0.insert(s.id.clone(), Page { channel, ..Page::new(&s.updated_at, sessions) });
+        self.0.insert(
+            s.id.clone(),
+            Page { channel, latest: latest.unwrap_or_default(), ..Page::new(&s.updated_at, sessions) },
+        );
     }
 
     /// Each page without its channel yet gets the channel the first session here that pushed it was running in when
@@ -281,6 +302,19 @@ impl Known {
         pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         let mut out: Vec<String> = Vec::new();
         for s in pages.into_iter().flat_map(|p| p.sessions.iter().rev()) {
+            if !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+
+    /// Each page's latest session, the one its messages go to, the most recently changed page's first, each once.
+    pub fn latest(&self) -> Vec<String> {
+        let mut pages: Vec<&Page> = self.0.values().collect();
+        pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        let mut out: Vec<String> = Vec::new();
+        for s in pages.into_iter().filter_map(|p| Some(&p.latest).filter(|s| !s.is_empty()).or(p.sessions.last())) {
             if !out.contains(s) {
                 out.push(s.clone());
             }
@@ -453,6 +487,28 @@ mod tests {
         assert_eq!(got, ["s-new"], "an empty or missing client session is someone else's: no owner from pushed_by");
     }
 
+    #[test]
+    fn a_session_that_comes_back_to_a_page_is_its_latest() {
+        let versions: Value = serde_json::json!([
+            {"created_at": "2027-01-01T03:00:00Z", "client": {"session_id": "s-1"}},
+            {"created_at": "2027-01-01T02:00:00Z", "client": {"session_id": "s-2"}},
+            {"created_at": "2027-01-01T01:00:00Z", "client": {"session_id": "s-1"}},
+        ]);
+        let v = versions.as_array().unwrap();
+        let space = Space { id: "p".into(), updated_at: "2027-01-01T03:00:00Z".into(), ..Default::default() };
+        let mut known = Known::default();
+        known.read(&space, sessions(v), latest(v));
+        assert_eq!(known.latest(), ["s-1"]);
+        assert_eq!(Known::from_json(&known.to_json()).latest(), ["s-1"], "kept over a restart");
+        known.0.get_mut("p").unwrap().latest.clear();
+        assert_eq!(known.latest(), ["s-2"], "kept before 0.13.0: its last session");
+        // the newest version someone else's: the newest of ours
+        let mut more = v.clone();
+        more.insert(0, serde_json::json!({"created_at": "2027-01-01T04:00:00Z", "client": {"session_id": ""}}));
+        assert_eq!(latest(&more).as_deref(), Some("s-1"));
+        assert_eq!(latest(&[]), None);
+    }
+
     fn who(sessions: &[&str]) -> Vec<(String, String)> {
         sessions.iter().map(|s| (s.to_string(), String::new())).collect()
     }
@@ -462,13 +518,17 @@ mod tests {
         let mut known = Known::default();
         let p1 = Space { id: "p1".into(), updated_at: "t1".into(), ..Default::default() };
         assert!(known.stale(&p1));
-        known.read(&p1, who(&["s-1"]));
+        known.read(&p1, who(&["s-1"]), None);
         assert!(!known.stale(&p1));
         assert!(known.stale(&Space { id: "p1".into(), updated_at: "t2".into(), ..Default::default() }));
         let again = Known::from_json(&known.to_json());
         assert_eq!(again, known);
         assert_eq!(again.publishers(), ["s-1"]);
-        known.read(&Space { id: "p2".into(), updated_at: "t9".into(), ..Default::default() }, who(&["s-2", "s-1"]));
+        known.read(
+            &Space { id: "p2".into(), updated_at: "t9".into(), ..Default::default() },
+            who(&["s-2", "s-1"]),
+            None,
+        );
         assert_eq!(known.publishers(), ["s-1", "s-2"], "the newest page's sessions first, its latest first, each once");
     }
 
@@ -519,7 +579,7 @@ mod tests {
         let pushed = |s: &str, t: i64| (s.to_string(), iso(t));
         let mut known = Known::default();
         // published by a session on another machine first, then by s-1 here at 100, while it ran in channel 19090
-        known.read(&p1, vec![pushed("elsewhere", 50), pushed("s-1", 100), pushed("s-2", 300)]);
+        known.read(&p1, vec![pushed("elsewhere", 50), pushed("s-1", 100), pushed("s-2", 300)], None);
         assert_eq!(known.settle(&seen(vec![])), [], "no session's channel known yet");
         assert_eq!(known.channels(), BTreeMap::new());
         let moved = vec![(90, 19090), (200, 25460)];
@@ -527,13 +587,14 @@ mod tests {
         assert_eq!(settled, [("p1".to_string(), 19090)], "where s-1 ran when it pushed, not where it is now");
         // a page pushed long before its first session was seen: not pinned, even though a later session's channel is
         let p2 = Space { id: "p2".into(), updated_at: "t1".into(), ..Default::default() };
-        known.read(&p2, vec![pushed("s-1", 10), pushed("s-2", 300)]);
+        known.read(&p2, vec![pushed("s-1", 10), pushed("s-2", 300)], None);
         assert_eq!(known.settle(&seen(vec![("s-1", vec![(1000, 19090)]), ("s-2", vec![(290, 25460)])])), []);
         known.0.remove("p2");
         // its agent works in another channel now, and pushes the page again from there: it stays in its own
         known.read(
             &Space { id: "p1".into(), updated_at: "t2".into(), ..Default::default() },
             vec![pushed("s-1", 100), pushed("s-3", 400)],
+            None,
         );
         assert_eq!(known.settle(&seen(vec![("s-1", vec![(200, 25460)]), ("s-3", vec![(390, 25460)])])), []);
         assert_eq!(known.channels(), BTreeMap::from([("p1".to_string(), 19090)]));
@@ -551,7 +612,7 @@ mod tests {
         };
         assert_eq!(old.settle(&latest), [], "not in the versions' order");
         assert_eq!(Known::from_json(&old.to_json()), old, "still without the order");
-        old.read(&p1, vec![pushed("s-1", 100), pushed("s-2", 300)]);
+        old.read(&p1, vec![pushed("s-1", 100), pushed("s-2", 300)], None);
         assert!(!old.stale(&p1));
         assert_eq!(
             old.settle(&latest),
